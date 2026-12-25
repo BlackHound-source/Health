@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+"""
+rcsnf_cardiac.py - Self-contained R-CSNF Early-Warning Engine (Physiological Extension).
+
+Generalizes Recurrent Continuous Schrödinger Neural Field (R-CSNF v3) for
+non-invasive, continuous early-warning monitoring across coupled physiological
+events—cardiac arrhythmias, respiratory failure/desaturation, acute hypotension,
+sepsis deterioration, and pre-ictal seizure precursors.
+
+Patches & best practices over raw rcsnf.py:
+  1. Disjoint non-wrapping spatial bands on S^1 per feature (RobustScaler + tanh).
+  2. Amplitude-safe velocity (tanh(diff)) instead of angular wrapping.
+  3. Periodic-length-safe ring distance (valid for any grid L, not only 2*pi).
+  4. Simultaneous unitary potential+coupling update (psi_old/phi_old saved before write).
+  5. Artifact / NaN validity gating: holds reservoir state instead of 0.0 jumps,
+     and pre-fills leading missing rows with training median (never raw 0.0).
+  6. Longer effective memory (configurable num_lags & lower alpha_inject; explicit
+     kwargs always override preset defaults; cfg.alpha_inject is single source of truth).
+  7. Multi-endpoint balanced logistic readout over ONE shared wave-field pass,
+     strict length/label validation, and patient-grouped out-of-fold Platt calibration.
+"""
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupKFold, StratifiedKFold
+from sklearn.preprocessing import RobustScaler
+
+TWO_PI = 2.0 * np.pi
+
+
+# ---------------------------------------------------------------------------
+# Built-in physiological endpoint presets (recommended non-invasive channels)
+# ---------------------------------------------------------------------------
+ENDPOINT_PRESETS: Dict[str, dict] = {
+    "cardiac_vf_vt": {
+        "channels": ["ecg_std", "ecg_iqr", "ecg_skew", "ecg_kurt", "lf_power", "hf_power", "zcr"],
+        "window_s": 10.0,
+        "stride_s": 5.0,
+        "horizon_s": 60.0,
+        "num_lags": 6,
+        "alpha_inject": 0.25,
+        "notes": "Pre-VF/VT warning on single-lead ECG strictly prior to onset (e.g., PhysioNet CUDB).",
+    },
+    "cardiac_af": {
+        "channels": ["hr_bpm", "rr_std_ms", "rmssd_ms", "pnn50_pct", "rr_min_ms", "rr_max_ms"],
+        "window_s": 30.0,
+        "stride_s": 15.0,
+        "horizon_s": 300.0,
+        "num_lags": 6,
+        "alpha_inject": 0.25,
+        "notes": "Paroxysmal AF screening & pre-onset HRV drift (e.g., PhysioNet AFPDB / LTAFDB).",
+    },
+    "respiratory_failure": {
+        "channels": ["resp_rate", "resp_amp_std", "spo2_pct", "spo2_slope", "hr_bpm", "rmssd_ms"],
+        "window_s": 30.0,
+        "stride_s": 10.0,
+        "horizon_s": 180.0,
+        "num_lags": 8,
+        "alpha_inject": 0.20,
+        "notes": "Apnea/hypoxemia & respiratory decompensation precursors (e.g., PhysioNet Apnea-ECG, BIDMC PPG/Resp).",
+    },
+    "acute_hypotension": {
+        "channels": ["map_est", "sbp_slope", "hr_bpm", "ptt_ms", "ppg_amp_std", "resp_rate"],
+        "window_s": 30.0,
+        "stride_s": 10.0,
+        "horizon_s": 300.0,
+        "num_lags": 8,
+        "alpha_inject": 0.20,
+        "notes": "Acute hypotensive episode warning from beat-level BP/PPG/HR trends (e.g., MIMIC-III/IV Waveform).",
+    },
+    "sepsis_deterioration": {
+        "channels": ["hr_bpm", "resp_rate", "spo2_pct", "temp_c", "map_est", "hrv_rmssd"],
+        "window_s": 300.0,
+        "stride_s": 60.0,
+        "horizon_s": 14400.0,
+        "num_lags": 12,
+        "alpha_inject": 0.15,
+        "notes": "Slow autonomic/vital-sign deterioration tracking (e.g., PhysioNet/CinC Challenge 2019).",
+    },
+    "neuro_seizure": {
+        "channels": ["eeg_delta", "eeg_theta", "eeg_alpha", "eeg_beta", "line_length", "hr_bpm"],
+        "window_s": 10.0,
+        "stride_s": 5.0,
+        "horizon_s": 180.0,
+        "num_lags": 6,
+        "alpha_inject": 0.25,
+        "notes": "Pre-ictal seizure warning from EEG band powers and heart-rate autonomic surges (e.g., CHB-MIT).",
+    },
+}
+
+
+def softplus(z: np.ndarray) -> np.ndarray:
+    z_clean = np.nan_to_num(z, nan=0.0, posinf=50.0, neginf=-50.0)
+    return np.logaddexp(0.0, z_clean)
+
+
+class SpectralRingGrid:
+    """Periodic 1-D lattice on S^1 with exact Fourier wavenumbers."""
+
+    def __init__(self, n: int = 64, L: float = TWO_PI):
+        if n < 2:
+            raise ValueError("grid_n must be at least 2.")
+        if L <= 0.0:
+            raise ValueError("grid length L must be positive.")
+        self.n = int(n)
+        self.L = float(L)
+        self.x = np.linspace(0.0, self.L, self.n, endpoint=False)
+        self.dx = self.L / self.n
+        self.k = 2.0 * np.pi * np.fft.fftfreq(self.n, d=self.dx)
+        self.k_sq = self.k ** 2
+
+
+@dataclass
+class RecurrentWaveConfig:
+    z: np.ndarray
+    phase: np.ndarray
+    omegas: np.ndarray
+    omega_weights: np.ndarray
+    D_psi: float
+    D_phi: float
+    alpha_inject: float
+    V_amp_psi: float = 0.4
+    V_amp_phi: float = 0.4
+
+    def amplitude(self) -> np.ndarray:
+        return softplus(self.z)
+
+    def copy(self) -> "RecurrentWaveConfig":
+        return RecurrentWaveConfig(
+            self.z.copy(),
+            self.phase.copy(),
+            self.omegas.copy(),
+            self.omega_weights.copy(),
+            float(self.D_psi),
+            float(self.D_phi),
+            float(self.alpha_inject),
+            float(self.V_amp_psi),
+            float(self.V_amp_phi),
+        )
+
+
+class _PlattCalibrator:
+    """Monotonic 1-D sigmoid calibrator mapping decision scores -> probabilities.
+
+    Enforces non-negative slope so noisy small-cohort OOF folds can never
+    invert score ranking; falls back to raw sigmoid if slope <= 0.
+    """
+
+    def __init__(self, C: float = 1.0):
+        self._lr = LogisticRegression(C=C, solver="lbfgs", max_iter=500)
+        self._identity = False
+
+    def fit(self, scores: np.ndarray, y: np.ndarray) -> "_PlattCalibrator":
+        self._lr.fit(scores.reshape(-1, 1), y.astype(int))
+        self._identity = bool(self._lr.coef_[0, 0] <= 0.0)
+        return self
+
+    def predict_proba(self, scores: np.ndarray) -> np.ndarray:
+        if self._identity:
+            z = np.clip(scores, -30.0, 30.0)
+            return 1.0 / (1.0 + np.exp(-z))
+        return self._lr.predict_proba(scores.reshape(-1, 1))[:, 1]
+
+
+class RecurrentCSNFCardiac:
+    """
+    Shared-reservoir, multi-endpoint R-CSNF early-warning model.
+
+    Example (single endpoint):
+        model = RecurrentCSNFCardiac(input_dim=6, preset="cardiac_af")
+        model.fit_sequences(train_seqs, train_labels, groups=patient_ids)
+        probs = model.predict_prob(test_seq)
+
+    Example (multiple simultaneous endpoints over ONE reservoir pass):
+        model = RecurrentCSNFCardiac(input_dim=8, calibrate=True)
+        model.fit_multi_endpoint(
+            train_seqs,
+            {
+                "cardiac_vf_vt": y_vf_list,
+                "respiratory_failure": y_resp_list,
+                "acute_hypotension": y_hypo_list,
+            },
+            groups=patient_ids,
+        )
+        probs_dict = model.predict_multi_endpoint(test_seq)
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        grid_n: int = 64,
+        num_lags: Optional[int] = None,
+        packet_width: float = 0.22,
+        pool_bins: int = 8,
+        t_evolve: float = 1.0,
+        evolve_steps: int = 10,
+        tau: float = 1.0,
+        washout: int = 3,
+        alpha_inject: Optional[float] = None,
+        clf_C: float = 0.25,
+        calibrate: bool = False,
+        calibration_folds: int = 3,
+        preset: Optional[str] = None,
+        cfg: Optional[RecurrentWaveConfig] = None,
+    ):
+        # Resolve defaults so explicit kwargs ALWAYS take precedence over preset
+        preset_lags, preset_alpha = 6, 0.25
+        if preset is not None:
+            if preset not in ENDPOINT_PRESETS:
+                raise ValueError(
+                    f"Unknown preset '{preset}'. Choose from {list(ENDPOINT_PRESETS)}"
+                )
+            p = ENDPOINT_PRESETS[preset]
+            preset_lags = int(p["num_lags"])
+            preset_alpha = float(p["alpha_inject"])
+
+        resolved_lags = preset_lags if num_lags is None else int(num_lags)
+        resolved_alpha = (
+            float(cfg.alpha_inject)
+            if (alpha_inject is None and cfg is not None)
+            else (preset_alpha if alpha_inject is None else float(alpha_inject))
+        )
+
+        # Explicit parameter validation
+        if input_dim < 1:
+            raise ValueError("input_dim must be at least 1.")
+        if grid_n < 2 or pool_bins < 1 or grid_n % pool_bins != 0:
+            raise ValueError("grid_n must be >= 2 and divisible by pool_bins (>= 1).")
+        if resolved_lags < 1:
+            raise ValueError("num_lags must be at least 1.")
+        if packet_width <= 0.0:
+            raise ValueError("packet_width must be positive.")
+        if t_evolve <= 0.0 or evolve_steps < 1 or tau <= 0.0:
+            raise ValueError("t_evolve > 0, evolve_steps >= 1, and tau > 0 are required.")
+        if washout < 0:
+            raise ValueError("washout must be non-negative.")
+        if not (0.0 < resolved_alpha <= 1.0):
+            raise ValueError("alpha_inject must lie in (0, 1].")
+        if clf_C <= 0.0:
+            raise ValueError("clf_C must be positive.")
+        if calibration_folds < 2:
+            raise ValueError("calibration_folds must be at least 2.")
+
+        self.input_dim = int(input_dim)
+        self.grid_n = int(grid_n)
+        self.grid = SpectralRingGrid(n=self.grid_n)
+        self.num_lags = resolved_lags
+        self.packet_width = float(packet_width)
+        self.pool_bins = int(pool_bins)
+        self.t_evolve = float(t_evolve)
+        self.evolve_steps = int(evolve_steps)
+        self.tau = float(tau)
+        self.washout = int(washout)
+        self.clf_C = float(clf_C)
+        self.calibrate = bool(calibrate)
+        self.calibration_folds = int(calibration_folds)
+        self.preset = preset
+
+        if cfg is None:
+            self.cfg = RecurrentWaveConfig(
+                z=np.zeros(self.grid.n),
+                phase=np.zeros(self.grid.n),
+                omegas=np.array([0.5, 1.25, 2.75]),
+                omega_weights=np.array([0.6, 0.3, 0.1]),
+                D_psi=0.01,
+                D_phi=0.01,
+                alpha_inject=resolved_alpha,
+                V_amp_psi=0.4,
+                V_amp_phi=0.4,
+            )
+        else:
+            self.cfg = cfg.copy()
+            if len(self.cfg.z) != self.grid.n or len(self.cfg.phase) != self.grid.n:
+                raise ValueError(
+                    f"cfg.z and cfg.phase must have length grid_n={self.grid.n}."
+                )
+            # Single source of truth for alpha_inject
+            if alpha_inject is not None:
+                self.cfg.alpha_inject = resolved_alpha
+
+        self.scaler: Optional[RobustScaler] = None
+        self.f_scaler: Optional[RobustScaler] = None
+        self.heads: Dict[str, LogisticRegression] = {}
+        self.calibrators: Dict[str, _PlattCalibrator] = {}
+        self.last_norm_err: float = 0.0
+        self._build_static_operators()
+
+    @property
+    def alpha_inject(self) -> float:
+        return float(self.cfg.alpha_inject)
+
+    @alpha_inject.setter
+    def alpha_inject(self, value: float) -> None:
+        v = float(value)
+        if not (0.0 < v <= 1.0):
+            raise ValueError("alpha_inject must lie in (0, 1].")
+        self.cfg.alpha_inject = v
+
+    def _build_static_operators(self) -> None:
+        n = self.grid.n
+        x = self.grid.x
+        self._dt = self.t_evolve / self.evolve_steps
+        sub_dt = self._dt / self.tau
+
+        self._prop_kinetic_psi = np.exp(-0.5j * self.cfg.D_psi * self.grid.k_sq * sub_dt)
+        self._prop_kinetic_phi = np.exp(-0.5j * self.cfg.D_phi * self.grid.k_sq * sub_dt)
+
+        self._V_psi = self.cfg.V_amp_psi * np.cos(2.0 * TWO_PI * x / self.grid.L)
+        self._V_phi = self.cfg.V_amp_phi * np.sin(3.0 * TWO_PI * x / self.grid.L)
+
+        t_mid = (np.arange(self.evolve_steps) + 0.5) * self._dt
+        coup = np.zeros((self.evolve_steps, n), dtype=np.complex128)
+        for w, weight in zip(self.cfg.omegas, self.cfg.omega_weights):
+            coup += weight * np.exp(1j * (self.cfg.phase[None, :] - w * t_mid[:, None]))
+        self._coupling = coup
+
+    def _safe_normalize(
+        self, psi: np.ndarray, phi: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, float]:
+        norm_sq = np.vdot(psi, psi).real + np.vdot(phi, phi).real
+        if not np.isfinite(norm_sq) or norm_sq < 1e-12:
+            psi = np.ones(self.grid.n, dtype=np.complex128) / np.sqrt(self.grid.n)
+            phi = np.zeros(self.grid.n, dtype=np.complex128)
+            return psi, phi, 1.0
+        norm = float(np.sqrt(norm_sq))
+        return psi / norm, phi / norm, norm
+
+    def _periodic_dist(self, center: float) -> np.ndarray:
+        """Signed shortest distance on periodic ring of length L."""
+        L = self.grid.L
+        return (self.grid.x - center + 0.5 * L) % L - 0.5 * L
+
+    def _encode_lags(self, u_lags_scaled: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Encode (num_lags, input_dim) robustly scaled features into disjoint bands on S^1."""
+        k, d_in = u_lags_scaled.shape
+        phi = np.zeros(self.grid.n, dtype=np.complex128)
+        psi = np.ones(self.grid.n, dtype=np.complex128) / np.sqrt(self.grid.n)
+
+        weights = np.exp(-0.22 * np.arange(k))
+        weights /= np.sum(weights)
+
+        # Amplitude-safe velocity (no angular wrapping artifacts)
+        diff = (u_lags_scaled[0] - u_lags_scaled[1]) if k > 1 else np.zeros(d_in)
+        velocity = np.tanh(0.7 * diff)
+
+        band_width = self.grid.L / d_in
+        margin = 0.12 * band_width
+        usable = band_width - 2.0 * margin
+        sigma = max(min(self.packet_width, 0.28 * band_width), 1e-3)
+
+        for f in range(d_in):
+            band_start = f * band_width + margin
+            for i in range(k):
+                pos_01 = 0.5 * (np.tanh(0.55 * u_lags_scaled[i, f]) + 1.0)
+                center = band_start + usable * pos_01
+                dist = self._periodic_dist(center)
+                packet = np.exp(-0.5 * (dist / sigma) ** 2)
+                phase_tilt = np.exp(
+                    1j
+                    * (
+                        velocity[f]
+                        * (i + 1)
+                        * 0.5
+                        * np.pi
+                        * dist
+                        / max(band_width, 1e-3)
+                    )
+                )
+                phi += (weights[i] / d_in) * packet.astype(np.complex128) * phase_tilt
+
+        psi, phi, _ = self._safe_normalize(psi, phi)
+        return psi, phi
+
+    def _step(
+        self,
+        prev_U: Optional[np.ndarray],
+        u_lags_scaled: np.ndarray,
+        is_valid: bool,
+    ) -> Tuple[np.ndarray, float]:
+        n = self.grid.n
+        sub_dt = self._dt / self.tau
+        a = self.cfg.amplitude()
+
+        # Artifact gating: hold prior wave state on corrupted/missing windows
+        if not is_valid:
+            if prev_U is None:
+                psi = np.ones(n, dtype=np.complex128) / np.sqrt(n)
+                phi = np.zeros(n, dtype=np.complex128)
+                psi, phi, _ = self._safe_normalize(psi, phi)
+                return np.concatenate([psi, phi]), 0.0
+            return prev_U.copy(), 0.0
+
+        psi_inj, phi_inj = self._encode_lags(u_lags_scaled)
+        if prev_U is None:
+            psi, phi = psi_inj, phi_inj
+            norm0 = 1.0
+        else:
+            prev_psi, prev_phi = prev_U[:n], prev_U[n:]
+            alpha = self.cfg.alpha_inject
+            phase_kick_psi = alpha * np.angle(psi_inj + 1e-12)
+            phase_kick_phi = alpha * np.angle(phi_inj + 1e-12)
+
+            psi = (prev_psi * (1.0 - 0.5 * alpha) + psi_inj * 0.5 * alpha) * np.exp(
+                1j * phase_kick_psi
+            )
+            phi = (prev_phi * (1.0 - 0.5 * alpha) + phi_inj * 0.5 * alpha) * np.exp(
+                1j * phase_kick_phi
+            )
+            psi, phi, norm0 = self._safe_normalize(psi, phi)
+
+        for k_idx in range(self.evolve_steps):
+            # Half kinetic step
+            psi = np.fft.ifft(np.fft.fft(psi) * self._prop_kinetic_psi)
+            phi = np.fft.ifft(np.fft.fft(phi) * self._prop_kinetic_phi)
+
+            # Exact unitary diagonal potential (half-step) + exact SU(2) coupling rotation
+            half_diag_psi = np.exp(-0.5j * self._V_psi * sub_dt)
+            half_diag_phi = np.exp(-0.5j * self._V_phi * sub_dt)
+            psi = psi * half_diag_psi
+            phi = phi * half_diag_phi
+
+            c_val = a * self._coupling[k_idx] * sub_dt
+            c_mag = np.abs(c_val)
+            cos_c = np.cos(c_mag)
+            sin_c = np.sin(c_mag)
+            unit_c = np.where(c_mag > 1e-12, c_val / np.where(c_mag > 1e-12, c_mag, 1.0), 0.0)
+
+            psi_old, phi_old = psi, phi
+            psi = cos_c * psi_old - 1j * sin_c * unit_c * phi_old
+            phi = cos_c * phi_old - 1j * sin_c * np.conj(unit_c) * psi_old
+
+            psi = psi * half_diag_psi
+            phi = phi * half_diag_phi
+
+            # Half kinetic step
+            psi = np.fft.ifft(np.fft.fft(psi) * self._prop_kinetic_psi)
+            phi = np.fft.ifft(np.fft.fft(phi) * self._prop_kinetic_phi)
+
+        psi, phi, norm_final = self._safe_normalize(psi, phi)
+        norm_err = abs(norm_final - 1.0)
+        return np.concatenate([psi, phi]), float(norm_err)
+
+    def _features(self, U: np.ndarray, lags_scaled: np.ndarray) -> np.ndarray:
+        n = self.grid.n
+        psi, phi = U[:n], U[n:]
+
+        p_psi = (np.abs(psi) ** 2).reshape(self.pool_bins, -1).mean(axis=1)
+        p_phi = (np.abs(phi) ** 2).reshape(self.pool_bins, -1).mean(axis=1)
+        re_psi = psi.real.reshape(self.pool_bins, -1).mean(axis=1)
+        im_psi = psi.imag.reshape(self.pool_bins, -1).mean(axis=1)
+        re_phi = phi.real.reshape(self.pool_bins, -1).mean(axis=1)
+        im_phi = phi.imag.reshape(self.pool_bins, -1).mean(axis=1)
+
+        d_psi = np.fft.ifft(1j * self.grid.k * np.fft.fft(psi))
+        flux_psi = np.imag(np.conj(psi) * d_psi).reshape(self.pool_bins, -1).mean(axis=1)
+
+        feats = np.concatenate([
+            p_psi,
+            p_phi[:-1],
+            re_psi,
+            im_psi,
+            re_phi,
+            im_phi,
+            flux_psi,
+            lags_scaled.reshape(-1),
+        ])
+        return np.nan_to_num(feats, nan=0.0, posinf=4.0, neginf=-4.0)
+
+    def _coerce_seq(self, x_raw: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x_raw, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        if arr.ndim != 2 or arr.shape[1] != self.input_dim:
+            raise ValueError(
+                f"Expected shape (T, {self.input_dim}), got {arr.shape}."
+            )
+        return arr
+
+    def transform_sequence(
+        self,
+        x_raw: np.ndarray,
+        valid_mask: Optional[np.ndarray] = None,
+        init_state: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Compute reservoir features for one sequence (T, input_dim).
+        Returns (features [T, F], effective_valid_mask [T]).
+        """
+        if self.scaler is None:
+            raise RuntimeError("Model must be fitted before transform_sequence().")
+        arr = self._coerce_seq(x_raw)
+        if len(arr) == 0:
+            raise ValueError("Input sequence must be non-empty.")
+
+        vm = np.all(np.isfinite(arr), axis=1)
+        if valid_mask is not None:
+            vm_in = np.asarray(valid_mask, dtype=bool)
+            if vm_in.shape != (len(arr),):
+                raise ValueError(
+                    f"valid_mask shape {vm_in.shape} does not match sequence length ({len(arr)},)."
+                )
+            vm = vm & vm_in
+
+        # Forward-fill invalid rows for the lag buffer only; pre-fill leading NaNs
+        # with training median (scaler.center_) instead of raw physical 0.0.
+        arr_ff = arr.copy()
+        last_valid = self.scaler.center_.copy()
+        for t in range(len(arr_ff)):
+            if vm[t]:
+                last_valid = arr_ff[t]
+            else:
+                arr_ff[t] = last_valid
+
+        scaled = np.clip(self.scaler.transform(arr_ff), -4.0, 4.0)
+
+        feats = []
+        worst_err = 0.0
+        U = init_state
+        for t in range(len(scaled)):
+            rows = [scaled[t - lag if (t - lag) >= 0 else 0] for lag in range(self.num_lags)]
+            lags = np.stack(rows)
+            U, err = self._step(U, lags, is_valid=bool(vm[t]))
+            worst_err = max(worst_err, err)
+            feats.append(self._features(U, lags))
+        self.last_norm_err = worst_err
+        return np.asarray(feats), vm
+
+    def _fit_oof_calibrator(
+        self,
+        F_std: np.ndarray,
+        Y_vec: np.ndarray,
+        G_vec: np.ndarray,
+    ) -> _PlattCalibrator:
+        """Fit Platt sigmoid calibration on out-of-fold decision scores (patient-grouped)."""
+        unique_groups = np.unique(G_vec)
+        n_pos = int((Y_vec == 1).sum())
+        n_neg = int((Y_vec == 0).sum())
+        n_splits = min(self.calibration_folds, len(unique_groups), n_pos, n_neg)
+
+        if n_splits >= 2:
+            splitter = GroupKFold(n_splits=n_splits)
+            splits = list(splitter.split(F_std, Y_vec, groups=G_vec))
+        else:
+            # Fallback if too few groups for grouped calibration
+            skf_splits = min(self.calibration_folds, n_pos, n_neg)
+            if skf_splits < 2:
+                full_scores = self._tmp_clf.decision_function(F_std)
+                return _PlattCalibrator().fit(full_scores, Y_vec)
+            splitter = StratifiedKFold(n_splits=skf_splits, shuffle=True, random_state=42)
+            splits = list(splitter.split(F_std, Y_vec))
+
+        oof_scores = np.empty(len(Y_vec), dtype=float)
+        filled = np.zeros(len(Y_vec), dtype=bool)
+        for tr_i, va_i in splits:
+            if len(np.unique(Y_vec[tr_i])) < 2:
+                continue
+            sub_clf = LogisticRegression(
+                C=self.clf_C, class_weight="balanced", max_iter=1000
+            ).fit(F_std[tr_i], Y_vec[tr_i])
+            oof_scores[va_i] = sub_clf.decision_function(F_std[va_i])
+            filled[va_i] = True
+
+        if filled.sum() < 10 or len(np.unique(Y_vec[filled])) < 2:
+            full_scores = self._tmp_clf.decision_function(F_std)
+            return _PlattCalibrator().fit(full_scores, Y_vec)
+        return _PlattCalibrator().fit(oof_scores[filled], Y_vec[filled])
+
+    def fit_multi_endpoint(
+        self,
+        seq_list: Sequence[np.ndarray],
+        endpoint_labels: Dict[str, Sequence[np.ndarray]],
+        valid_masks: Optional[Sequence[Optional[np.ndarray]]] = None,
+        groups: Optional[Sequence] = None,
+        washout: Optional[int] = None,
+    ) -> "RecurrentCSNFCardiac":
+        """
+        Fit ONE shared wave reservoir and multiple binary early-warning heads
+        (e.g., cardiac_vf_vt, respiratory_failure, acute_hypotension).
+        Labels may contain NaN or -1 for windows masked out for a specific endpoint.
+        Pass `groups` (patient IDs, length == len(seq_list)) for leak-free OOF calibration.
+        """
+        if len(seq_list) == 0:
+            raise ValueError("seq_list must be non-empty.")
+        if valid_masks is not None and len(valid_masks) != len(seq_list):
+            raise ValueError("valid_masks length must match seq_list length.")
+        if groups is not None and len(groups) != len(seq_list):
+            raise ValueError("groups length must match seq_list length.")
+        if not endpoint_labels:
+            raise ValueError("endpoint_labels must contain at least one endpoint.")
+
+        for ep_name, y_seq_list in endpoint_labels.items():
+            if len(y_seq_list) != len(seq_list):
+                raise ValueError(
+                    f"Endpoint '{ep_name}' label list length ({len(y_seq_list)}) "
+                    f"does not match seq_list length ({len(seq_list)})."
+                )
+
+        w = self.washout if washout is None else int(washout)
+        if w < 0:
+            raise ValueError("washout must be non-negative.")
+
+        coerced_seqs = [self._coerce_seq(x) for x in seq_list]
+        all_valid_rows = []
+        for idx, arr in enumerate(coerced_seqs):
+            vm = np.all(np.isfinite(arr), axis=1)
+            if valid_masks is not None and valid_masks[idx] is not None:
+                vm_in = np.asarray(valid_masks[idx], dtype=bool)
+                if vm_in.shape != (len(arr),):
+                    raise ValueError(
+                        f"valid_masks[{idx}] shape {vm_in.shape} != ({len(arr)},)."
+                    )
+                vm = vm & vm_in
+            if vm.any():
+                all_valid_rows.append(arr[vm])
+
+        if not all_valid_rows:
+            raise ValueError("No finite valid training rows found across seq_list.")
+        self.scaler = RobustScaler().fit(np.vstack(all_valid_rows))
+
+        # Single shared reservoir pass
+        seq_feats: List[np.ndarray] = []
+        seq_keep: List[np.ndarray] = []
+        for idx, arr in enumerate(coerced_seqs):
+            vm_in = valid_masks[idx] if valid_masks is not None else None
+            F, vm = self.transform_sequence(arr, valid_mask=vm_in, init_state=None)
+            keep = np.zeros(len(F), dtype=bool)
+            if len(F) > w:
+                keep[w:] = vm[w:]
+            seq_feats.append(F)
+            seq_keep.append(keep)
+
+        all_keep_feats = [F[k] for F, k in zip(seq_feats, seq_keep) if k.any()]
+        if not all_keep_feats:
+            raise ValueError(
+                f"No valid training windows remain after washout={w}. "
+                "Reduce washout or provide longer sequences."
+            )
+        self.f_scaler = RobustScaler().fit(np.vstack(all_keep_feats))
+
+        self.heads.clear()
+        self.calibrators.clear()
+        seq_groups = np.arange(len(coerced_seqs)) if groups is None else np.asarray(groups)
+
+        for ep_name, y_seq_list in endpoint_labels.items():
+            F_ep, Y_ep, G_ep = [], [], []
+            for idx, (F, keep, y_seq) in enumerate(zip(seq_feats, seq_keep, y_seq_list)):
+                y_arr = np.asarray(y_seq, dtype=float)
+                if y_arr.shape != (len(F),):
+                    raise ValueError(
+                        f"Endpoint '{ep_name}' sequence {idx} label shape {y_arr.shape} "
+                        f"does not match input length ({len(F)},)."
+                    )
+                if not keep.any():
+                    continue
+                ep_valid = keep & np.isfinite(y_arr) & (y_arr >= 0)
+                if ep_valid.any():
+                    y_vals = y_arr[ep_valid]
+                    if not np.all(np.isin(y_vals, [0.0, 1.0])):
+                        raise ValueError(
+                            f"Endpoint '{ep_name}' contains non-binary valid labels "
+                            f"(expected 0/1, with NaN or -1 for masked windows)."
+                        )
+                    F_ep.append(F[ep_valid])
+                    Y_ep.append(y_vals.astype(int))
+                    G_ep.append(np.full(int(ep_valid.sum()), seq_groups[idx]))
+
+            if not F_ep:
+                raise ValueError(f"No valid training windows for endpoint '{ep_name}'.")
+            F_std = np.clip(self.f_scaler.transform(np.vstack(F_ep)), -6.0, 6.0)
+            Y_vec = np.concatenate(Y_ep)
+            G_vec = np.concatenate(G_ep)
+
+            if len(np.unique(Y_vec)) < 2:
+                raise ValueError(
+                    f"Endpoint '{ep_name}' has only one class in valid training windows: "
+                    f"{np.unique(Y_vec).tolist()}."
+                )
+
+            clf = LogisticRegression(
+                C=self.clf_C, class_weight="balanced", max_iter=1000
+            ).fit(F_std, Y_vec)
+            self.heads[ep_name] = clf
+
+            if self.calibrate:
+                self._tmp_clf = clf
+                self.calibrators[ep_name] = self._fit_oof_calibrator(F_std, Y_vec, G_vec)
+                del self._tmp_clf
+
+        return self
+
+    def fit_sequences(
+        self,
+        seq_list: Sequence[np.ndarray],
+        y_list: Sequence[np.ndarray],
+        valid_masks: Optional[Sequence[Optional[np.ndarray]]] = None,
+        groups: Optional[Sequence] = None,
+        washout: Optional[int] = None,
+        endpoint_name: str = "default",
+    ) -> "RecurrentCSNFCardiac":
+        """Convenience wrapper for single-endpoint binary early-warning training."""
+        return self.fit_multi_endpoint(
+            seq_list,
+            {endpoint_name: y_list},
+            valid_masks=valid_masks,
+            groups=groups,
+            washout=washout,
+        )
+
+    def predict_multi_endpoint(
+        self,
+        x_raw: np.ndarray,
+        valid_mask: Optional[np.ndarray] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Run ONE reservoir pass and return risk probabilities for every fitted endpoint."""
+        if not self.heads or self.f_scaler is None:
+            raise RuntimeError("Model must be fitted before calling predict.")
+        F, _ = self.transform_sequence(x_raw, valid_mask=valid_mask, init_state=None)
+        F_std = np.clip(self.f_scaler.transform(F), -6.0, 6.0)
+
+        out: Dict[str, np.ndarray] = {}
+        for ep_name, clf in self.heads.items():
+            if ep_name in self.calibrators:
+                scores = clf.decision_function(F_std)
+                out[ep_name] = self.calibrators[ep_name].predict_proba(scores)
+            else:
+                out[ep_name] = clf.predict_proba(F_std)[:, 1]
+        return out
+
+    def predict_prob(
+        self,
+        x_raw: np.ndarray,
+        valid_mask: Optional[np.ndarray] = None,
+        endpoint_name: Optional[str] = None,
+    ) -> np.ndarray:
+        """Return 1-D probability array for a single fitted endpoint."""
+        probs = self.predict_multi_endpoint(x_raw, valid_mask=valid_mask)
+        if endpoint_name is not None:
+            return probs[endpoint_name]
+        if len(probs) != 1:
+            raise ValueError(
+                f"Multiple endpoints fitted ({list(probs)}); pass endpoint_name=..."
+            )
+        return next(iter(probs.values()))
